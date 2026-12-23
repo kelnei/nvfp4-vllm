@@ -3,7 +3,7 @@
 End-to-end walkthrough: quantize a model to NVFP4 and serve it with vLLM.
 
 **Hardware used:** NVIDIA RTX PRO 6000 Blackwell Workstation (SM 12.0, 96 GB VRAM)
-**Confirmed working:** vLLM 0.30.0, torch 2.13.0+cu130, llmcompressor 0.14.0
+**Confirmed working:** vLLM 0.35.0, torch 2.14.0+cu130, llmcompressor 0.16.0
 
 ---
 
@@ -59,10 +59,11 @@ sudo apt-get install -y python3.12-dev gcc
 ### Python environment
 
 Dependencies are managed via `pyproject.toml` with exact pins for the core stack
-(vLLM 0.30.0, llmcompressor 0.14.0, transformers 5.17.0 — llmcompressor's cap).
-One quirk: vLLM 0.30.0 pins `compressed-tensors==0.17.0` while llmcompressor
-0.14.0 pins `==0.19.0`, so the `[tool.uv]` section forces the newer release with
-`override-dependencies` — without it the packages cannot resolve together.
+(vLLM 0.35.0, llmcompressor 0.16.0, transformers 5.25.1, the newest release
+inside vLLM's `<5.26.0` cap). One quirk: vLLM 0.35.0 pins
+`compressed-tensors==0.20.1` while llmcompressor 0.16.0 pins `==0.21.0`, so the
+`[tool.uv]` section forces the newer release with `override-dependencies`
+(without it the packages cannot resolve together).
 
 For hybrid linear-attention models (Qwen3.5/3.6/3.8), the optional
 `fast-calib` extra installs `flash-linear-attention` and `causal-conv1d` so
@@ -83,8 +84,8 @@ python -c "import vllm; print(vllm.__version__)"
 
 Expected output:
 ```
-2.13.0+cu130 True
-0.30.0
+2.14.0+cu130 True
+0.35.0
 ```
 
 ---
@@ -870,7 +871,7 @@ that NVFP4 kernels are loaded, not a fallback. Open issues in vllm-project/vllm:
 [#30707](https://github.com/vllm-project/vllm/issues/30707),
 [#31085](https://github.com/vllm-project/vllm/issues/31085).
 
-**Confirmed working on RTX PRO 6000 Blackwell (SM 12.0) with vLLM 0.25.1** — CUTLASS
+**Confirmed working on RTX PRO 6000 Blackwell (SM 12.0) with vLLM 0.35.0**: CUTLASS
 NVFP4 kernels load correctly with the `compressed-tensors` quantization path.
 
 ### Out of memory during quantization

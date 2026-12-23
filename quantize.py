@@ -96,6 +96,7 @@ from compressed_tensors.quantization import (
 )
 from compressed_tensors.quantization.lifecycle.forward import fake_quantize
 from compressed_tensors.utils import match_name
+from compressed_tensors.utils.match import match_targets
 from compressed_tensors.utils.safetensors_load import (
     get_safetensors_header,
     get_weight_mappings,
@@ -1095,7 +1096,9 @@ def rank_mlp_gptq_loss(
     --sensitivity-context does not apply here.
     """
     # llm-compressor 0.14 moved the Hessian helpers to gptq.helpers and made
-    # quantize_weight a batched, observer-free kernel.
+    # quantize_weight a batched, observer-free kernel. 0.16 changed the
+    # accumulate_hessian counter from batch count to token count, so divide by
+    # whatever it returns to match GPTQ's own Hessian normalization.
     from llmcompressor.modifiers.gptq.gptq_quantize import quantize_weight
     from llmcompressor.modifiers.gptq.helpers import (
         accumulate_hessian,
@@ -1506,6 +1509,44 @@ def fix_ignore_list(output_dir: Path, extra_ignore: list[str] | None = None) -> 
 # particular is actively misleading to anyone reading the config. Harmless on
 # reload (they round-trip back into init_kwargs), so this is hygiene, not a fix.
 TOKENIZER_SAVE_STATE_KEYS = ("backend", "is_local", "local_files_only")
+
+
+def restore_config_targets(output_dir: Path, model) -> None:
+    """Restore recipe targets that compressed-tensors 0.21 consolidates away.
+
+    QuantizationConfig.from_pretrained() rebuilds config_groups from the live
+    modules and replaces each group's targets with consolidated concrete-name
+    regexes. That drops regex targets which matched no module at quantization
+    time -- notably FP8_ATTN_FUSED_TARGET, which vLLM needs to resolve the
+    fused qkv_proj scheme -- and rewrites the user's regexes into per-layer
+    anchored lists. Recover each saved group's original targets from the live
+    modules' quantization_scheme, which still carries what the recipe wrote.
+    """
+    config_path = output_dir / "config.json"
+    config = json.loads(config_path.read_text())
+    qconfig = config.get("quantization_config")
+    if qconfig is None:
+        return
+
+    live = [
+        (name, module, module.quantization_scheme)
+        for name, module in model.named_modules()
+        if getattr(module, "quantization_scheme", None) is not None
+    ]
+    changed = False
+    for group in (qconfig.get("config_groups") or {}).values():
+        saved = group.get("targets") or []
+        for name, module, scheme in live:
+            if not match_targets(name, module, saved):
+                continue
+            original = list(getattr(scheme, "targets", None) or [])
+            if original and original != saved:
+                group["targets"] = original
+                changed = True
+            break
+    if changed:
+        config_path.write_text(json.dumps(config, indent=2))
+        print("Restored original quantization targets in config.json.")
 
 
 def strip_tokenizer_save_state(output_dir: Path) -> None:
@@ -1938,6 +1979,10 @@ def main():
 
     print("\nLoading model...")
     load_kwargs = dict(dtype=args.dtype)
+    # transformers >=5.25 enables HF hub kernels by default at load time.
+    # They replace module forwards (bypassing llmcompressor's calibration
+    # hooks) and may swizzle weights at load time, so force torch forwards.
+    load_kwargs["use_kernels"] = False
     if not args.cpu_offload:
         load_kwargs["device_map"] = "auto"
     if args.trust_remote_code:
@@ -2408,6 +2453,7 @@ def main():
         print("Saved processor config (multimodal model)")
 
     preserve_dropped_tensors(model_id, Path(output_dir), model)
+    restore_config_targets(Path(output_dir), model)
     fix_ignore_list(Path(output_dir), extra_ignore=args.ignore)
     strip_tokenizer_save_state(Path(output_dir))
 

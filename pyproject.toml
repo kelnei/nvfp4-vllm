@@ -5,10 +5,11 @@ description = "NVFP4 quantization and vLLM serving scripts"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "llmcompressor==0.14.0",
-    # llmcompressor 0.14.0 caps transformers at 5.17.0 (PyPI latest is 5.18.x)
-    "transformers==5.17.0",
-    "vllm==0.30.0",
+    "llmcompressor==0.16.0",
+    # vllm 0.35.0 caps transformers at <5.26.0 while llmcompressor 0.16.0
+    # requires >=5.24.0, so 5.25.1 is the newest usable release.
+    "transformers==5.25.1",
+    "vllm==0.35.0",
     "datasets>=4.8.4",
 ]
 
@@ -22,11 +23,11 @@ fast-calib = [
 ]
 
 [tool.uv]
-# vllm 0.30.0 pins compressed-tensors==0.17.0 while llmcompressor 0.14.0
-# pins ==0.19.0; force the newer release so both can resolve. Both agree on
-# torch==2.13.0.
+# vllm 0.35.0 pins compressed-tensors==0.20.1 while llmcompressor 0.16.0
+# pins ==0.21.0; force the newer release so both can resolve. vllm pins
+# torch==2.14.0, which llmcompressor 0.16.0 allows.
 override-dependencies = [
-    "compressed-tensors==0.19.0",
+    "compressed-tensors==0.21.0",
 ]
 # causal-conv1d's setup.py imports torch, so it cannot build in an isolated
 # environment.

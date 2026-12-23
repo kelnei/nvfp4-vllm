@@ -20,9 +20,9 @@ embedding, and FP8 dynamic on the MTP routed experts. The model is loaded
 through llm-compressor's load_context (MoE linearization and MTP) with
 CPU/disk offload, and the host RAM budget reserves room for the sequential
 pipeline's cached activations. Pass --trust-remote-code. This path needs
-transformers 5.27.1 (qwen4_moe), newer than vLLM 0.35.0's <5.26.0 pin, so
-run it in a separate quantization venv; serving Qwen4 needs vLLM 0.36.0 or
-the Qwen4 nightly image.
+transformers 5.27.1 (qwen4_moe), which the project venv forces past
+vLLM 0.35.0's <5.26.0 declaration via override-dependencies; serving Qwen4
+still needs vLLM 0.36.0 or the Qwen4 nightly image.
 
 Usage:
     python quantize.py [--model MODEL_ID] [--output OUTPUT_DIR]

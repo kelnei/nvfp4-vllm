@@ -2,16 +2,16 @@
 
 Scripts for quantizing language models to NVFP4 and serving them with vLLM.
 
-**Requirements:** NVIDIA Blackwell GPU (SM 12.0+), Python 3.12, [uv](https://github.com/astral-sh/uv)
+**Requirements:** NVIDIA Blackwell GPU (SM 12.0+), Python 3.14, [uv](https://github.com/astral-sh/uv)
 
 ## Setup
 
 ```bash
 # Install system dependencies (one-time)
-sudo apt-get install -y python3.12-dev gcc
+sudo apt-get install -y python3.14-dev gcc
 
 # Create virtual environment and install dependencies
-uv venv .venv --python 3.12
+uv venv .venv --python 3.14
 source .venv/bin/activate
 uv sync
 ```
@@ -75,10 +75,11 @@ python chat.py
 `quantize.py` auto-detects `qwen4_moe` checkpoints and builds the Qwen4 recipe:
 NVFP4 GPTQ + `imatrix_mse` on the routed experts, FP8 dynamic on all other eligible
 Linear layers, FP8 per-tensor on the PLE n-gram embedding, and FP8 dynamic on the MTP
-routed experts. It requires `--trust-remote-code` and transformers 5.27.1; because
-vLLM 0.35.0 pins transformers `<5.26.0`, run Qwen4 quantization in a separate
-quantization environment (see [GUIDE.md](GUIDE.md#qwen4-35b-a3b-moe)). The loader
-spills part of the BF16 checkpoint to `--offload-folder` so host RAM is left for the
+routed experts. It requires `--trust-remote-code` and transformers 5.27.1, which
+the project venv pins through `[tool.uv] override-dependencies` to get past vLLM
+0.35.0's `<5.26.0` declaration (see [GUIDE.md](GUIDE.md#qwen4-35b-a3b-moe)).
+Serving Qwen4 still needs vLLM 0.36.0 or the Qwen4 nightly image. The loader spills
+part of the BF16 checkpoint to `--offload-folder` so host RAM is left for the
 sequential calibration activation cache.
 
 ### verify.py

@@ -53,27 +53,35 @@ Triton (bundled with torch/vLLM) compiles CUDA kernel utilities at runtime and r
 Python development headers and GCC:
 
 ```bash
-sudo apt-get install -y python3.12-dev gcc
+sudo apt-get install -y python3.14-dev gcc
 ```
 
 ### Python environment
 
 Dependencies are managed via `pyproject.toml` with exact pins for the core stack
-(vLLM 0.35.0, llmcompressor 0.16.0, transformers 5.25.1, the newest release
-inside vLLM's `<5.26.0` cap). One quirk: vLLM 0.35.0 pins
-`compressed-tensors==0.20.1` while llmcompressor 0.16.0 pins `==0.21.0`, so the
-`[tool.uv]` section forces the newer release with `override-dependencies`
-(without it the packages cannot resolve together).
+(vLLM 0.35.0, llmcompressor 0.16.0, transformers 5.27.1). Two packages need
+`[tool.uv] override-dependencies` to resolve together:
 
-For hybrid linear-attention models (Qwen3.5/3.6/3.8), the optional
+- vLLM 0.35.0 pins `compressed-tensors==0.20.1` while llmcompressor 0.16.0 pins
+  `==0.21.0`, so the override forces `compressed-tensors==0.21.0`.
+- vLLM 0.35.0 declares `transformers<5.26.0`, but Qwen4 (`qwen4_moe`) needs
+  transformers >= 5.26.0 and llmcompressor 0.16.0 allows up to 5.27.1. Upstream
+  vLLM main lifted the cap to `<5.28.0` (PRs #71824 and #72820), and vLLM
+  0.35.0 works with 5.27.1 in local testing, so the override forces
+  `transformers==5.27.1`.
+
+For hybrid linear-attention models (Qwen3.5/3.6/3.8, Qwen4), the optional
 `fast-calib` extra installs `flash-linear-attention` and `causal-conv1d` so
-Gated DeltaNet calibration doesn't run on transformers' slow torch fallback.
-`causal-conv1d` builds from source and needs nvcc on PATH (see the CUDA
-toolkit note below): `uv sync --extra fast-calib`.
+Gated DeltaNet calibration doesn't run on transformers' slow torch fallback
+(the dilated PLE conv still falls back). `causal-conv1d` builds from source as
+a CUDA extension and needs nvcc on PATH, a host gcc within CUDA's supported
+range, and CUDA headers compatible with the host glibc (see the CUDA toolkit
+note below): `uv sync --extra fast-calib`. Because it is an extra, pass
+`--extra fast-calib` on later `uv sync` runs to keep it installed.
 
 ```bash
-# Create a Python 3.12 virtual environment and install all dependencies
-uv venv .venv --python 3.12
+# Create a Python 3.14 virtual environment and install all dependencies
+uv venv .venv --python 3.14
 source .venv/bin/activate
 uv sync
 
@@ -134,17 +142,13 @@ python quantize.py \
 ### Qwen4-35B-A3B (MoE)
 
 Qwen4 checkpoints (`Qwen4MoeForConditionalGeneration`, `model_type`
-`qwen4_moe`) need transformers >= 5.26 (tested with 5.27.1), which conflicts
-with vLLM 0.35.0's `<5.26.0` pin. Quantize in a separate environment; serving
-needs vLLM 0.36.0 or the Qwen4 nightly image.
+`qwen4_moe`) need transformers >= 5.26 (pinned at 5.27.1 in the project venv;
+see [Python environment](#python-environment)). Serving Qwen4 still needs
+vLLM 0.36.0 or the Qwen4 nightly image, because vLLM 0.35.0 does not register
+the `Qwen4MoeForConditionalGeneration` architecture.
 
 ```bash
-uv venv .venv-qwen4 --python 3.12
-uv pip install --python .venv-qwen4/bin/python \
-  torch==2.14.0 llmcompressor==0.16.0 transformers==5.27.1 datasets==5.2.0 \
-  tiktoken xgrammar torchvision
-
-.venv-qwen4/bin/python quantize.py \
+.venv/bin/python quantize.py \
   --model Qwen/Qwen4-35B-A3B \
   --output Qwen4-35B-A3B-NVFP4 \
   --trust-remote-code --samples 2048 --max-len 1024 \

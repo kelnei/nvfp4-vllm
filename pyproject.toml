@@ -3,20 +3,22 @@ name = "nvfp4-vllm"
 version = "0.2.0"
 description = "NVFP4 quantization and vLLM serving scripts"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.14,<3.15"
 dependencies = [
     "llmcompressor==0.16.0",
-    # vllm 0.35.0 caps transformers at <5.26.0 while llmcompressor 0.16.0
-    # requires >=5.24.0, so 5.25.1 is the newest usable release.
-    "transformers==5.25.1",
+    # Qwen4 (qwen4_moe) needs transformers >=5.26.0 and llmcompressor 0.16.0
+    # allows up to 5.27.1. vllm 0.35.0 still declares transformers<5.26.0;
+    # upstream main lifted the cap to <5.28.0, so force 5.27.1 below.
+    "transformers==5.27.1",
     "vllm==0.35.0",
     "datasets>=4.8.4",
 ]
 
 [project.optional-dependencies]
 # DeltaNet calibration fast path (transformers falls back to a slow torch
-# implementation without these). causal-conv1d is an sdist that needs nvcc;
-# install with the ~/cuda-13.0 env vars active: uv sync --extra fast-calib
+# implementation without these). causal-conv1d is an sdist that builds a CUDA
+# extension; it needs nvcc, a host gcc within CUDA's supported range, and CUDA
+# headers compatible with the host glibc: uv sync --extra fast-calib
 fast-calib = [
     "flash-linear-attention",
     "causal-conv1d",
@@ -28,6 +30,7 @@ fast-calib = [
 # torch==2.14.0, which llmcompressor 0.16.0 allows.
 override-dependencies = [
     "compressed-tensors==0.21.0",
+    "transformers==5.27.1",
 ]
 # causal-conv1d's setup.py imports torch, so it cannot build in an isolated
 # environment.

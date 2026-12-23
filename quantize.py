@@ -652,7 +652,12 @@ def _fake_quant_weight(weight, args: QuantizationArgs, chunk: int = 4096):
     which every strategy here computes row-locally. Chunking keeps a 12B
     model's largest projection from needing an fp32 copy of itself.
     """
-    observer = Observer.load_from_registry(args.observer, base_name="weight", args=args)
+    # Preset weight args leave observer=None; compressed-tensors resolves the
+    # default (memoryless_minmax) only inside the modifier pipeline. The KL
+    # scan calls fake-quant directly, so name the default here.
+    observer = Observer.load_from_registry(
+        args.observer or "memoryless_minmax", base_name="weight", args=args
+    )
     observer(weight)
     qparams = observer.get_qparams()
     scale, zero_point = qparams["scale"], qparams["zero_point"]

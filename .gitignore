@@ -1,4 +1,5 @@
 .venv/
+.venv-qwen4/
 __pycache__/
 *.py[cod]
 

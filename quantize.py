@@ -12,6 +12,18 @@ qkv/z/out projections get an explicit NVFP4 group of their own (FP8 with
 --fp8-deltanet) and the tiny in_proj_a/in_proj_b gating projections stay
 unquantized — automatic, keyed off the live module tree.
 
+Qwen4-35B-A3B (model_type qwen4_moe) is detected automatically and uses its
+own mixed-precision recipe: NVFP4 GPTQ + imatrix_mse on the routed experts
+(256 per layer), FP8 dynamic on every other eligible Linear (attention,
+DeltaNet, shared expert, indexer), FP8 per-tensor on the PLE n-gram
+embedding, and FP8 dynamic on the MTP routed experts. The model is loaded
+through llm-compressor's load_context (MoE linearization and MTP) with
+CPU/disk offload, and the host RAM budget reserves room for the sequential
+pipeline's cached activations. Pass --trust-remote-code. This path needs
+transformers 5.27.1 (qwen4_moe), newer than vLLM 0.35.0's <5.26.0 pin, so
+run it in a separate quantization venv; serving Qwen4 needs vLLM 0.36.0 or
+the Qwen4 nightly image.
+
 Usage:
     python quantize.py [--model MODEL_ID] [--output OUTPUT_DIR]
                        [--samples N] [--max-len N] [--weight-only]
@@ -24,6 +36,7 @@ Usage:
                        [--ignore PATTERN ...] [--dtype TYPE]
                        [--trust-remote-code] [--dataset DATASET]
                        [--split SPLIT] [--vision-samples N]
+                       [--offload-folder DIR]
 
 Defaults:
     model      = Qwen/Qwen2.5-0.5B-Instruct
@@ -82,8 +95,12 @@ Defaults:
 """
 
 import argparse
+import ctypes
+import gc
 import json
 import random
+import shutil
+import tempfile
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import NamedTuple
@@ -191,6 +208,38 @@ LM_HEAD_TARGET = r"re:.*lm_head$"
 # through lm_head, which is on the ignore list unless --fp8-lm-head takes it
 # off (and even then the table itself stays at model dtype).
 PLE_TARGET = r"re:.*embed_tokens_per_layer$"
+
+# Qwen4-35B-A3B (Qwen4MoeForConditionalGeneration). The checkpoint stores
+# routed experts as stacked 3D parameters; llmcompressor's load_context
+# linearizes them into per-expert Linear modules before quantization. The
+# MTP decoder lives under mtp.layers.*.mtp_block in the live model and is
+# converted back to mtp.layers.* on disk, so the wildcard matches both.
+QWEN4_MODEL_TYPE = "qwen4_moe"
+QWEN4_EXPERTS_TARGET = (
+    r"re:^model\.language_model\.layers\.\d+\.mlp\.experts\.\d+\.(gate|up|down)_proj$"
+)
+QWEN4_MTP_EXPERTS_TARGET = (
+    r"re:^mtp\..*\.mlp\.experts\.\d+\.(gate_proj|up_proj|down_proj)$"
+)
+QWEN4_PLE_SUFFIX = ".ple.ple_embedding.ngram_embedding"
+QWEN4_BASE_IGNORE = [
+    "lm_head",
+    r"re:.*visual.*",
+    r"re:.*hyper_connection.*",
+    r"re:.*mlp\.shared_expert_gate$",
+]
+QWEN4_MTP_IGNORE_TARGET = r"re:^mtp\..*"
+# The observer settings used by RedHatAI's Qwen4-35B-A3B-NVFP4 release recipe.
+QWEN4_EXPERT_IMATRIX_KWARGS = {
+    "maxshrink": 1.0 - 0.8 / 1.8,
+    "expand": 1.8,
+    "grid": 200,
+    "grid_type": "linear",
+    "patience": 0,
+    "norm": 2.0,
+    "magnitude_normalization": False,
+    "strict": True,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -1547,6 +1596,20 @@ def _preserve_imatrix_stats():
         IMatrixMSEObserver._stats_attrs = original
 
 
+def _map_to_checkpoint_name(model, name: str) -> str:
+    """Translate a live HF module name to its on-disk checkpoint name."""
+    conversions = getattr(model, "_weight_conversions", None)
+    if not conversions:
+        return name
+    key = name + ".weight"
+    for conv in reversed(conversions):
+        rev = conv.reverse_transform()
+        renamed, matched = rev.rename_source_key(key)
+        if matched is not None:
+            key = renamed
+    return key.removesuffix(".weight")
+
+
 def restore_config_targets(output_dir: Path, model) -> None:
     """Restore recipe targets that compressed-tensors 0.21 consolidates away.
 
@@ -1557,6 +1620,8 @@ def restore_config_targets(output_dir: Path, model) -> None:
     fused qkv_proj scheme -- and rewrites the user's regexes into per-layer
     anchored lists. Recover each saved group's original targets from the live
     modules' quantization_scheme, which still carries what the recipe wrote.
+    Match against both the live HF name and its checkpoint name, since
+    conversions can rename MTP blocks or shard the PLE embedding.
     """
     config_path = output_dir / "config.json"
     config = json.loads(config_path.read_text())
@@ -1565,15 +1630,21 @@ def restore_config_targets(output_dir: Path, model) -> None:
         return
 
     live = [
-        (name, module, module.quantization_scheme)
+        (name, _map_to_checkpoint_name(model, name), module, module.quantization_scheme)
         for name, module in model.named_modules()
         if getattr(module, "quantization_scheme", None) is not None
     ]
     changed = False
     for group in (qconfig.get("config_groups") or {}).values():
         saved = group.get("targets") or []
-        for name, module, scheme in live:
-            if not match_targets(name, module, saved):
+        for name, checkpoint_name, module, scheme in live:
+            if not (
+                match_targets(name, module, saved)
+                or (
+                    checkpoint_name != name
+                    and match_targets(checkpoint_name, module, saved)
+                )
+            ):
                 continue
             original = list(getattr(scheme, "targets", None) or [])
             if original and original != saved:
@@ -1583,6 +1654,431 @@ def restore_config_targets(output_dir: Path, model) -> None:
     if changed:
         config_path.write_text(json.dumps(config, indent=2))
         print("Restored original quantization targets in config.json.")
+
+
+def fix_qwen4_config(output_dir: Path, ple_modules: list[str]) -> None:
+    """Set Qwen4 config fields that compressed-tensors' resave drops."""
+    config_path = output_dir / "config.json"
+    config = json.loads(config_path.read_text())
+    changed = False
+    text_config = config.get("text_config")
+    if isinstance(text_config, dict) and ple_modules:
+        if text_config.get("ple_embedding_dtype") != "float8_e4m3fn":
+            text_config["ple_embedding_dtype"] = "float8_e4m3fn"
+            changed = True
+    qconfig = config.get("quantization_config")
+    if qconfig and ple_modules:
+        for group in (qconfig.get("config_groups") or {}).values():
+            targets = group.get("targets") or []
+            if any("ngram_embedding" in str(t) for t in targets):
+                if list(targets) != ple_modules:
+                    group["targets"] = list(ple_modules)
+                    changed = True
+        quantized_layers = qconfig.setdefault("quantized_layers", {})
+        for name in ple_modules:
+            if quantized_layers.get(name) != {"quant_algo": "FP8"}:
+                quantized_layers[name] = {"quant_algo": "FP8"}
+                changed = True
+    if changed:
+        config_path.write_text(json.dumps(config, indent=2))
+        print("Updated Qwen4 config: ple_embedding_dtype, PLE target, quantized_layers.")
+
+
+def _install_chunked_naive_compressor():
+    """Pack huge tensor-strategy FP8 tables in row chunks.
+
+    The PLE n-gram embedding is 38 GiB BF16 and compresses to 19 GiB FP8.
+    NaiveQuantizationCompressor allocates a full-size torch.empty_like(weight)
+    before casting to FP8, so on a 96 GB GPU the 38 + 38 + 19 GiB peak OOMs.
+    Chunking rows keeps the peak at the original tensor plus the FP8 output.
+    """
+    from compressed_tensors.compressors.naive_quantized.base import (
+        NaiveQuantizationCompressor,
+    )
+    from compressed_tensors.quantization import QuantizationStrategy
+    from compressed_tensors.quantization.lifecycle.forward import (
+        quantize as ct_quantize,
+    )
+
+    original = NaiveQuantizationCompressor.__dict__["compress"]
+
+    @classmethod
+    def compress(cls, state_dict, scheme):
+        weights = scheme.weights
+        weight = state_dict.get("weight")
+        if (
+            weight is not None
+            and weights is not None
+            and getattr(weights, "strategy", None) == QuantizationStrategy.TENSOR
+            and weight.numel() * weight.element_size() > 2 * 1024**3
+        ):
+            state_dict = state_dict.copy()
+            weight = state_dict.pop("weight")
+            scale = state_dict.get("weight_scale")
+            zero_point = state_dict.get("weight_zero_point", None)
+            output_dtype = weights.pytorch_dtype()
+            out = torch.empty_like(weight, dtype=output_dtype)
+            row_bytes = max(1, weight.shape[1] * weight.element_size())
+            chunk_rows = max(1, (256 * 1024**2) // row_bytes)
+            for start in range(0, weight.shape[0], chunk_rows):
+                end = min(start + chunk_rows, weight.shape[0])
+                out[start:end] = ct_quantize(
+                    x=weight[start:end],
+                    scale=scale,
+                    zero_point=zero_point,
+                    args=weights,
+                    dtype=output_dtype,
+                )
+            state_dict["weight"] = out
+            return cls._remove_symmetric_zp(state_dict, scheme)
+        return original.__func__(cls, state_dict, scheme)
+
+    NaiveQuantizationCompressor.compress = compress
+    return lambda: setattr(NaiveQuantizationCompressor, "compress", original)
+
+
+def build_qwen4_recipe(args, model):
+    """Build the Qwen4-35B-A3B mixed-precision recipe from the live modules."""
+    module_names = [name for name, _ in model.named_modules()]
+    expert_modules = sorted(
+        n for n in module_names if match_name(n, QWEN4_EXPERTS_TARGET)
+    )
+    if not expert_modules:
+        raise SystemExit(
+            f"Qwen4 recipe matched no routed expert projections "
+            f"({QWEN4_EXPERTS_TARGET!r}); the model was not linearized into "
+            "per-expert modules."
+        )
+    ple_modules = sorted(
+        name
+        for name, module in model.named_modules()
+        if isinstance(module, torch.nn.Embedding)
+        and name.endswith(QWEN4_PLE_SUFFIX)
+    )
+    if not ple_modules:
+        raise SystemExit(
+            f"Qwen4 recipe matched no PLE n-gram embedding (suffix "
+            f"{QWEN4_PLE_SUFFIX!r})."
+        )
+    mtp_modules = sorted(
+        n for n in module_names if match_name(n, QWEN4_MTP_EXPERTS_TARGET)
+    )
+    has_mtp = hasattr(model, "mtp") and bool(mtp_modules)
+    if hasattr(model, "mtp") and not mtp_modules:
+        print(
+            "MTP:         loaded but no routed expert projections matched; "
+            "leaving MTP unquantized"
+        )
+    elif not hasattr(model, "mtp"):
+        print(
+            "MTP:         not loaded; preserve_dropped_tensors will copy "
+            "source MTP unchanged"
+        )
+    print(
+        f"Qwen4:       {len(expert_modules)} routed expert projections, "
+        f"{len(ple_modules)} PLE embedding(s), "
+        f"{len(mtp_modules)} MTP expert projections"
+    )
+
+    experts = preset_name_to_scheme("NVFP4", [QWEN4_EXPERTS_TARGET])
+    experts.weights.observer = "imatrix_mse"
+    experts.weights.observer_kwargs = QWEN4_EXPERT_IMATRIX_KWARGS.copy()
+    experts.input_activations.observer = "static_minmax"
+    experts.input_activations.observer_kwargs = {}
+
+    other_linears = preset_name_to_scheme("FP8_DYNAMIC", ["Linear"])
+    other_linears.weights.observer = "memoryless_minmax"
+    other_linears.weights.observer_kwargs = {}
+    other_linears.input_activations.observer = None
+    other_linears.input_activations.observer_kwargs = {}
+
+    ple = preset_name_to_scheme("FP8", ple_modules)
+    ple.weights.strategy = "tensor"
+    ple.weights.scale_dtype = torch.bfloat16
+    ple.weights.observer = "memoryless_minmax"
+    ple.weights.observer_kwargs = {}
+    ple.input_activations = None
+    ple.output_activations = None
+
+    backbone_ignore = list(QWEN4_BASE_IGNORE) + [QWEN4_MTP_IGNORE_TARGET]
+    for pattern in args.ignore:
+        if pattern not in backbone_ignore:
+            backbone_ignore.append(pattern)
+    backbone_groups = {
+        "nvfp4_routed_experts": experts,
+        "fp8_dynamic_other_linears": other_linears,
+        "ple_fp8_ngram_embeddings": ple,
+    }
+    if args.gptq_mlp == "off":
+        backbone = QuantizationModifier(
+            config_groups=backbone_groups, ignore=backbone_ignore
+        )
+        print("GPTQ experts: off -> NVFP4 via plain quantization modifier")
+    else:
+        backbone = GPTQModifier(
+            config_groups=backbone_groups,
+            ignore=backbone_ignore,
+            block_size=128,
+            dampening_frac=0.01,
+            actorder="static",
+            batched_quantization="auto",
+        )
+        print("GPTQ experts: on (imatrix_mse observer + static actorder)")
+    recipe = []
+
+    if has_mtp:
+        mtp_experts = preset_name_to_scheme(
+            "FP8_DYNAMIC", [QWEN4_MTP_EXPERTS_TARGET]
+        )
+        mtp_experts.weights.observer = "memoryless_minmax"
+        mtp_experts.weights.observer_kwargs = {}
+        mtp_experts.input_activations.dynamic = True
+        mtp_experts.input_activations.observer = None
+        mtp_experts.input_activations.observer_kwargs = {}
+        mtp_ignore = list(QWEN4_BASE_IGNORE)
+        for pattern in args.ignore:
+            if pattern not in mtp_ignore:
+                mtp_ignore.append(pattern)
+        # MTP experts are a data-free FP8_DYNAMIC group. Keeping them out of
+        # the calibration-backed GPTQ modifier avoids oneshot's "no MTP
+        # calibration" guard while still quantizing them. Keep this modifier
+        # first so the GPTQ sequential pipeline is last and packs each
+        # subgraph while it is onloaded; the reverse order makes the final
+        # DataFreePipeline pack all 30k modules at once and OOMs on the PLE
+        # embedding.
+        recipe.append(
+            QuantizationModifier(
+                config_groups={"mtp_fp8_dynamic_routed_experts": mtp_experts},
+                ignore=mtp_ignore,
+            )
+        )
+    recipe.append(backbone)
+    return recipe, ple_modules
+
+
+def run_qwen4_quantize(
+    args,
+    model,
+    tokenizer,
+    processor,
+    output_dir: Path,
+    auto_offload_dir: Path | None,
+    ds,
+) -> None:
+    """Quantize Qwen4-35B-A3B with its routed-expert NVFP4 recipe."""
+    text_config = model.config.get_text_config()
+    declares_mtp = bool(
+        getattr(text_config, "num_mtp_layers", None)
+        or getattr(text_config, "mtp_num_hidden_layers", None)
+    )
+    if declares_mtp and not hasattr(model, "mtp"):
+        raise SystemExit(
+            "Checkpoint declares MTP layers but load_context(load_mtp=True) did "
+            "not load them; Qwen4 quantization needs transformers 5.27.1."
+        )
+
+    recipe, ple_modules = build_qwen4_recipe(args, model)
+    model.config.text_config.ple_embedding_dtype = "float8_e4m3fn"
+
+    oneshot_kwargs = {}
+    if processor is not None:
+        oneshot_kwargs["processor"] = processor
+    if args.pipeline != "auto":
+        oneshot_kwargs["pipeline"] = args.pipeline
+
+    # Each sequential subgraph onloads its BF16 layer, quantizes it, and
+    # offloads it again. The old CPU tensors are freed, but Python cycles and
+    # glibc's retained heap keep host RSS climbing by hundreds of MB per layer
+    # unless collected and trimmed. Do both after every subgraph offload.
+    import llmcompressor.pipelines.sequential.pipeline as sequential_pipeline
+
+    original_offload = sequential_pipeline.subgraph_offload_modules
+    libc = None
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+    except OSError:
+        pass
+
+    def _offload_and_trim(*call_args, **call_kwargs):
+        result = original_offload(*call_args, **call_kwargs)
+        gc.collect()
+        if libc is not None:
+            try:
+                libc.malloc_trim(0)
+            except AttributeError:
+                pass
+        return result
+
+    sequential_pipeline.subgraph_offload_modules = _offload_and_trim
+    restore_chunked_compressor = _install_chunked_naive_compressor()
+    try:
+        print("Applying Qwen4 NVFP4 quantization with calibration data...")
+        oneshot(
+            model=model,
+            dataset=ds,
+            recipe=recipe,
+            max_seq_length=args.max_len,
+            num_calibration_samples=args.samples,
+            moe_calibrate_all_experts=True,
+            trust_remote_code_model=args.trust_remote_code,
+            **oneshot_kwargs,
+        )
+        print(f"\nSaving quantized model to ./{output_dir} ...")
+        model.save_pretrained(output_dir, save_compressed=True)
+    finally:
+        sequential_pipeline.subgraph_offload_modules = original_offload
+        restore_chunked_compressor()
+
+    tokenizer.save_pretrained(output_dir)
+    if processor is not None:
+        processor.save_pretrained(output_dir)
+        if hasattr(processor, "image_processor"):
+            processor.image_processor.save_pretrained(output_dir)
+        print("Saved processor config (multimodal model)")
+
+    preserve_dropped_tensors(args.model, output_dir, model)
+    restore_config_targets(output_dir, model)
+    fix_ignore_list(output_dir, extra_ignore=args.ignore)
+    fix_qwen4_config(output_dir, ple_modules)
+    strip_tokenizer_save_state(output_dir)
+
+    size_mb = (
+        sum(f.stat().st_size for f in output_dir.rglob("*") if f.is_file())
+        / 1024**2
+    )
+    print(f"Done. Output size: {size_mb:.0f} MB  (saved to ./{output_dir})")
+    if auto_offload_dir is not None:
+        shutil.rmtree(auto_offload_dir, ignore_errors=True)
+
+
+def main_qwen4(args, model_id: str, config, output_dir: str) -> None:
+    """Load and quantize a Qwen4-35B-A3B checkpoint."""
+    if not args.trust_remote_code:
+        raise SystemExit(
+            "Qwen4 checkpoints ship their tokenizer/processor as custom code; "
+            "pass --trust-remote-code."
+        )
+    if args.weight_only:
+        raise SystemExit(
+            "--weight-only is not implemented for the Qwen4 MoE recipe; run "
+            "W4A4 with calibration data."
+        )
+    if args.fp8_lm_head:
+        raise SystemExit("--fp8-lm-head is not part of the Qwen4 MoE recipe.")
+    if args.fp8_mlp != "off":
+        raise SystemExit(
+            "--fp8-mlp targets dense MLP projections; the Qwen4 recipe already "
+            "keeps all non-expert Linear modules at FP8."
+        )
+    if args.int8_ple == "on":
+        raise SystemExit(
+            "--int8-ple is for the Gemma-4 PLE table; Qwen4 PLE uses FP8 in "
+            "this recipe."
+        )
+    if args.fp8_deltanet:
+        print(
+            "DeltaNet:    Qwen4 recipe already keeps DeltaNet linears at FP8; "
+            "--fp8-deltanet is redundant."
+        )
+    if args.vision_samples != "auto":
+        try:
+            args.vision_samples = int(args.vision_samples)
+        except ValueError:
+            raise SystemExit(
+                f"--vision-samples must be 'auto' or an integer, got "
+                f"{args.vision_samples!r}"
+            ) from None
+        if not 0 <= args.vision_samples <= args.samples:
+            raise SystemExit(
+                f"--vision-samples must be between 0 and --samples "
+                f"({args.samples}), got {args.vision_samples}"
+            )
+
+    print(f"Model:       {model_id}")
+    print("Mode:        Qwen4 MoE (NVFP4 routed experts + FP8 other linears + FP8 PLE)")
+    print(f"Output dir:  {output_dir}")
+    print(f"Dtype:       {args.dtype}")
+    print(f"Ignore:      {args.ignore}")
+    print(f"Calibration: {args.samples} samples, max {args.max_len} tokens each")
+    print(f"Dataset:     {args.dataset}")
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_id, trust_remote_code=args.trust_remote_code
+    )
+    try:
+        processor = AutoProcessor.from_pretrained(
+            model_id, trust_remote_code=args.trust_remote_code
+        )
+    except Exception:
+        processor = None
+    if isinstance(processor, PreTrainedTokenizerBase):
+        processor = None
+
+    # Build the calibration loader first: its token count sets how much host
+    # RAM the sequential pipeline will cache between decoder layers, which
+    # determines how much of the model can stay on CPU instead of disk.
+    print("\nLoading calibration dataset...")
+    ds = build_dataset(args, args.dataset, "Calibration", tokenizer, processor)
+    total_tokens = sum(sample["input_ids"].shape[-1] for sample in ds.dataset)
+    text_config = config.get_text_config()
+    hidden_size = getattr(text_config, "hidden_size", 0) or 0
+    hc_count = getattr(text_config, "hc_count", 1) or 1
+    # Qwen4 decoder-layer subgraphs start and end on the flattened
+    # hyper-connection hidden state, hc_count * hidden_size wide.
+    activation_bytes = total_tokens * hidden_size * hc_count * 2
+    import psutil
+
+    available = psutil.virtual_memory().available
+    # Leave generous headroom: sequential calibration grows RSS by a few
+    # hundred MB per processed CPU-resident layer even after GC and malloc
+    # trimming, and the desktop shares the same host.
+    reserve = 40 * 1024**3
+    cpu_budget = available - activation_bytes - reserve
+    if cpu_budget < 16 * 1024**3:
+        raise SystemExit(
+            f"Not enough host RAM for Qwen4 calibration: "
+            f"{available / 1024**3:.1f} GiB available, estimated "
+            f"{activation_bytes / 1024**3:.1f} GiB of cached activations. "
+            "Reduce --samples or --max-len."
+        )
+    print(
+        f"Activation cache: ~{activation_bytes / 1024**3:.1f} GiB; "
+        f"CPU weight budget: {cpu_budget / 1024**3:.1f} GiB"
+    )
+
+    print("\nLoading model...")
+    load_kwargs = dict(dtype=args.dtype, use_kernels=False)
+    # Qwen4-35B-A3B is ~106 GiB in BF16: too large for a 96 GB GPU and close
+    # to host RAM. auto_offload keeps the weights in CPU/disk offload caches
+    # and lets llm-compressor dispatch layers to the GPU during calibration.
+    load_kwargs["device_map"] = "auto_offload"
+    load_kwargs["max_memory"] = {"cpu": int(cpu_budget)}
+    auto_offload_dir = None
+    if args.offload_folder:
+        offload_dir = Path(args.offload_folder)
+        offload_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        offload_dir = Path(tempfile.mkdtemp(prefix="nvfp4-offload-"))
+        auto_offload_dir = offload_dir
+    load_kwargs["offload_folder"] = str(offload_dir)
+    if args.trust_remote_code:
+        load_kwargs["trust_remote_code"] = True
+
+    model_cls = AutoModelForCausalLM
+    declared = (getattr(config, "architectures", None) or [None])[0]
+    if declared is not None and hasattr(transformers, declared):
+        model_cls = getattr(transformers, declared)
+        if model_cls is not AutoModelForCausalLM:
+            print(f"Model class: {declared} (declared by checkpoint config)")
+
+    from llmcompressor.utils import load_context
+
+    with load_context(model_cls, load_mtp=True):
+        model = model_cls.from_pretrained(model_id, **load_kwargs)
+
+    run_qwen4_quantize(
+        args, model, tokenizer, processor, Path(output_dir), auto_offload_dir, ds
+    )
 
 
 def strip_tokenizer_save_state(output_dir: Path) -> None:
@@ -1670,10 +2166,11 @@ def parse_args():
         "on-disk format and serving cost, but ~20%% lower KL vs the BF16 "
         "original (plain minmax and scale-only imatrix both measure no "
         "better than each other). "
-        "'auto' (default) enables it for dense models and skips it for MoE "
-        "(per-expert calibration coverage is too thin), --weight-only, and "
-        "--no-fp8-attn runs. 'on' requires calibration data, --fp8-attn, "
-        "and a non-MoE model.",
+        "'auto' (default) enables it for dense models, skips it for generic "
+        "MoE models (per-expert calibration coverage is too thin), and "
+        "enables it on Qwen4's routed experts. 'on' requires calibration "
+        "data, --fp8-attn, and a dense or Qwen4 model; on Qwen4 'off' falls "
+        "back to plain NVFP4 with the same observer.",
     )
     p.add_argument(
         "--gptq-mlp-damp",
@@ -1780,7 +2277,9 @@ def parse_args():
     p.add_argument(
         "--trust-remote-code",
         action="store_true",
-        help="Trust remote code when loading model/tokenizer",
+        help="Trust remote code when loading model/tokenizer (required for "
+        "Qwen4, whose tokenizer and processor ship as Python files in the "
+        "checkpoint)",
     )
     p.add_argument(
         "--dataset",
@@ -1833,6 +2332,14 @@ def parse_args():
         "layers to GPU during calibration. Use for large MoE models "
         "that don't fit alongside expert-unpacking overhead.",
     )
+    p.add_argument(
+        "--offload-folder",
+        default=None,
+        metavar="DIR",
+        help="Directory for accelerate disk offload when loading a model "
+        "larger than host RAM (currently used by the Qwen4 MoE path). "
+        "Defaults to a temporary directory that is removed after saving.",
+    )
     return p.parse_args()
 
 
@@ -1843,6 +2350,13 @@ def main():
     basename = model_id.rstrip("/").split("/")[-1]
     suffix = "-NVFP4-W4A16" if args.weight_only else "-NVFP4"
     output_dir = args.output or (basename + suffix)
+
+    config = AutoConfig.from_pretrained(
+        model_id, trust_remote_code=args.trust_remote_code
+    )
+    if getattr(config, "model_type", None) == QWEN4_MODEL_TYPE:
+        main_qwen4(args, model_id, config, output_dir)
+        return
 
     scheme = "NVFP4A16" if args.weight_only else "NVFP4"
     # Regex targets outrank the class-name target when a module matches both
@@ -2028,9 +2542,6 @@ def main():
     # ...ForConditionalGeneration resolves to ...ForCausalLM), which would
     # silently drop the vision tower from the saved checkpoint.
     model_cls = AutoModelForCausalLM
-    config = AutoConfig.from_pretrained(
-        model_id, trust_remote_code=args.trust_remote_code
-    )
     declared = (getattr(config, "architectures", None) or [None])[0]
     if declared is not None and hasattr(transformers, declared):
         model_cls = getattr(transformers, declared)

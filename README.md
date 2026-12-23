@@ -68,6 +68,18 @@ python chat.py
 | `--vision-samples` | `auto` | Share of `--samples` that carry an image. `auto` = 12.5% when the checkpoint has an image processor, 0 otherwise |
 | `--split` | auto | Dataset split (`train_sft` for ultrachat, `train` otherwise); ignored for multi-source mixtures |
 | `--cpu-offload` | off | Load model to system RAM; llm-compressor dispatches layers to GPU during calibration (use for large MoE models) |
+| `--offload-folder` | temp dir | Disk-offload directory for models larger than host RAM; currently used by the Qwen4 MoE path (the temp default is removed after saving) |
+
+### Qwen4-35B-A3B
+
+`quantize.py` auto-detects `qwen4_moe` checkpoints and builds the Qwen4 recipe:
+NVFP4 GPTQ + `imatrix_mse` on the routed experts, FP8 dynamic on all other eligible
+Linear layers, FP8 per-tensor on the PLE n-gram embedding, and FP8 dynamic on the MTP
+routed experts. It requires `--trust-remote-code` and transformers 5.27.1; because
+vLLM 0.35.0 pins transformers `<5.26.0`, run Qwen4 quantization in a separate
+quantization environment (see [GUIDE.md](GUIDE.md#qwen4-35b-a3b-moe)). The loader
+spills part of the BF16 checkpoint to `--offload-folder` so host RAM is left for the
+sequential calibration activation cache.
 
 ### verify.py
 

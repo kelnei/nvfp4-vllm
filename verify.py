@@ -256,9 +256,64 @@ def report_deviations(module, dev, deq, orig, limit, findings, confirm) -> int:
     return max(discarded, 0)
 
 
+_STACK_CACHE: dict[tuple[int, str], torch.Tensor] = {}
+_STACK_ORDER: list[tuple[int, str]] = []
+
+
+def _stacked_source(orig, key: str) -> torch.Tensor:
+    cache_key = (id(orig), key)
+    if cache_key in _STACK_CACHE:
+        return _STACK_CACHE[cache_key]
+    value = orig(key)
+    _STACK_CACHE[cache_key] = value
+    _STACK_ORDER.append(cache_key)
+    while len(_STACK_ORDER) > 4:
+        old = _STACK_ORDER.pop(0)
+        _STACK_CACHE.pop(old, None)
+    return value
+
+
+def _source_weight(module: str, orig) -> torch.Tensor:
+    """Resolve a checkpoint module's source weight, including linearized MoE experts."""
+    key = f"{module}.weight"
+    if key in orig.index:
+        return orig(key)
+    match = re.match(
+        r"^(.*\.mlp\.experts)\.(\d+)\.(gate_proj|up_proj|down_proj)$", module
+    )
+    if match is not None:
+        parent, index, proj = match.group(1), int(match.group(2)), match.group(3)
+        if proj == "down_proj":
+            return _stacked_source(orig, f"{parent}.down_proj")[index]
+        fused = _stacked_source(orig, f"{parent}.gate_up_proj")
+        half = fused.shape[1] // 2
+        return fused[index, :half] if proj == "gate_proj" else fused[index, half:]
+    raise KeyError(key)
+
+
+def _is_gptq_linear_group(module: str, config: dict) -> bool:
+    """Whether an FP8 module's group was GPTQ-compensated (plain-rounding bounds don't apply)."""
+    groups = config.get("quantization_config", {}).get("config_groups", {})
+    lookup = module.rsplit(".shard_", 1)[0] if ".shard_" in module else module
+    for group in groups.values():
+        targets = group.get("targets", [])
+        if lookup in targets:
+            return False
+        for target in targets:
+            if target.startswith("re:") and re.match(target[3:], module):
+                return False
+    for group in groups.values():
+        targets = group.get("targets", [])
+        if "Linear" in targets:
+            weights = group.get("weights") or {}
+            if weights.get("actorder") or "mse" in (weights.get("observer") or ""):
+                return True
+    return False
+
+
 def load_nvfp4(module, quant, orig):
     """Dequantize an NVFP4 module and return (dev, deq, source)."""
-    source = orig(f"{module}.weight").float()
+    source = _source_weight(module, orig).float()
     rows, cols = source.shape
     packed = quant(f"{module}.weight_packed")
     scale = quant(f"{module}.weight_scale").float()
@@ -270,6 +325,19 @@ def load_nvfp4(module, quant, orig):
     return dev, deq, source
 
 
+def _fp8_scale(module: str, quant) -> torch.Tensor:
+    """Return an FP8 weight's scale; sharded tables share the parent scale."""
+    name = f"{module}.weight_scale"
+    if name in quant.index:
+        return quant(name).float()
+    if ".shard_" in module:
+        parent = module.rsplit(".shard_", 1)[0]
+        shared = f"{parent}.weight_scale"
+        if shared in quant.index:
+            return quant(shared).float()
+    raise KeyError(name)
+
+
 def load_fp8(module, quant, orig):
     """Dequantize an FP8 module and return (dev, deq, source).
 
@@ -277,9 +345,9 @@ def load_fp8(module, quant, orig):
     E4M3 magnitude so near-zero weights don't read as noise; rescaled so
     DEV_THRESHOLD_MINMAX corresponds to rel > FP8_REL_THRESHOLD.
     """
-    source = orig(f"{module}.weight").float()
+    source = _source_weight(module, orig).float()
     weight = quant(f"{module}.weight").float()
-    scale = quant(f"{module}.weight_scale").float()
+    scale = _fp8_scale(module, quant)
     deq = weight * scale
     floor = (scale * 2**-5).expand_as(source)
     rel = (deq - source).abs() / torch.maximum(source.abs(), floor)
@@ -300,9 +368,12 @@ def check_deviation(quant, orig, config, findings) -> tuple[int, int]:
     )
     checked = 0
     transients = 0
+    skipped_fp8 = 0
 
     for module in modules_nvfp4:
-        if f"{module}.weight" not in orig.index:
+        try:
+            _source_weight(module, orig)
+        except KeyError:
             continue
         checked += 1
         dev, deq, source = load_nvfp4(module, quant, orig)
@@ -324,7 +395,12 @@ def check_deviation(quant, orig, config, findings) -> tuple[int, int]:
         )
 
     for module in modules_fp8:
-        if f"{module}.weight" not in orig.index:
+        try:
+            _source_weight(module, orig)
+        except KeyError:
+            continue
+        if _is_gptq_linear_group(module, config):
+            skipped_fp8 += 1
             continue
         checked += 1
         dev, deq, source = load_fp8(module, quant, orig)
@@ -338,6 +414,11 @@ def check_deviation(quant, orig, config, findings) -> tuple[int, int]:
             confirm=lambda m=module: load_fp8(m, quant, orig),
         )
 
+    if skipped_fp8:
+        print(
+            f"  (skipped {skipped_fp8} GPTQ-compensated FP8 Linear modules; "
+            "plain-rounding bounds do not apply)"
+        )
     return checked, transients
 
 

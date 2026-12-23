@@ -131,6 +131,38 @@ python quantize.py \
   --max-len 2048
 ```
 
+### Qwen4-35B-A3B (MoE)
+
+Qwen4 checkpoints (`Qwen4MoeForConditionalGeneration`, `model_type`
+`qwen4_moe`) need transformers >= 5.26 (tested with 5.27.1), which conflicts
+with vLLM 0.35.0's `<5.26.0` pin. Quantize in a separate environment; serving
+needs vLLM 0.36.0 or the Qwen4 nightly image.
+
+```bash
+uv venv .venv-qwen4 --python 3.12
+uv pip install --python .venv-qwen4/bin/python \
+  torch==2.14.0 llmcompressor==0.16.0 transformers==5.27.1 datasets==5.2.0 \
+  tiktoken xgrammar torchvision
+
+.venv-qwen4/bin/python quantize.py \
+  --model Qwen/Qwen4-35B-A3B \
+  --output Qwen4-35B-A3B-NVFP4 \
+  --trust-remote-code --samples 2048 --max-len 1024 \
+  --offload-folder /tmp/qwen4-offload
+```
+
+`quantize.py` detects `qwen4_moe` and applies the routed-expert recipe:
+NVFP4 GPTQ + `imatrix_mse` on the 256 routed experts per layer, FP8 dynamic on
+all other eligible Linear layers (attention, DeltaNet, shared expert, indexer),
+FP8 per-tensor on the PLE n-gram embedding, and FP8 dynamic on the MTP routed
+experts. The checkpoint's tokenizer and processor ship as Python files, so
+`--trust-remote-code` is required. The script loads the ~106 GiB BF16 model
+through llm-compressor's `load_context` (MTP loading, MoE linearization, and
+CPU/disk offload), reserves host RAM for the sequential pipeline's activation
+cache, and spills the rest to `--offload-folder`. `--gptq-mlp off` replaces
+expert GPTQ with plain NVFP4; `--weight-only`, `--fp8-mlp`, `--fp8-lm-head`,
+and `--int8-ple` do not apply to this recipe. The output is about 45 GB.
+
 ### Calibration data
 
 W4A4 quantization derives activation scales from whatever text you feed it, so

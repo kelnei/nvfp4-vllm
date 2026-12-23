@@ -84,7 +84,7 @@ Defaults:
 import argparse
 import json
 import random
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import NamedTuple
 
@@ -1516,6 +1516,37 @@ def fix_ignore_list(output_dir: Path, extra_ignore: list[str] | None = None) -> 
 TOKENIZER_SAVE_STATE_KEYS = ("backend", "is_local", "local_files_only")
 
 
+@contextmanager
+def _preserve_imatrix_stats():
+    """Keep IMatrixMSEObserver importance stats alive across a double observe.
+
+    With --pipeline basic a QuantizationModifier and a GPTQModifier share one
+    whole-model subgraph. QuantizationModifier's epoch-end update calls
+    get_qparams() on every quantized module, including GPTQ's, which deletes
+    _imatrix_sum/_imatrix_count; GPTQ's own epoch-end observe then accesses the
+    deleted attributes and raises AttributeError. Keeping the importance
+    tensors out of _stats_attrs leaves them for GPTQ's re-observe, which
+    recomputes the same weight qparams. Remove once llmcompressor stops
+    updating modules owned by another modifier in the basic pipeline.
+    """
+    try:
+        from llmcompressor.observers.imatrix import IMatrixMSEObserver
+    except ImportError:
+        yield
+        return
+
+    original = IMatrixMSEObserver._stats_attrs
+    filtered = [a for a in original if a not in ("_imatrix_sum", "_imatrix_count")]
+    if filtered == original:
+        yield
+        return
+    IMatrixMSEObserver._stats_attrs = filtered
+    try:
+        yield
+    finally:
+        IMatrixMSEObserver._stats_attrs = original
+
+
 def restore_config_targets(output_dir: Path, model) -> None:
     """Restore recipe targets that compressed-tensors 0.21 consolidates away.
 
@@ -2418,25 +2449,31 @@ def main():
         oneshot_kwargs = {}
         if args.pipeline != "auto":
             oneshot_kwargs["pipeline"] = args.pipeline
-        if gather_recipe is not None:
-            print("Gathering imatrix statistics (separate calibration pass)...")
+        preserve = (
+            _preserve_imatrix_stats()
+            if args.pipeline == "basic" and gptq_mlp == "on"
+            else nullcontext()
+        )
+        with preserve:
+            if gather_recipe is not None:
+                print("Gathering imatrix statistics (separate calibration pass)...")
+                oneshot(
+                    model=model,
+                    dataset=ds,
+                    recipe=gather_recipe,
+                    max_seq_length=args.max_len,
+                    num_calibration_samples=args.samples,
+                    **oneshot_kwargs,
+                )
+            print("Applying NVFP4 quantization with calibration data...")
             oneshot(
                 model=model,
                 dataset=ds,
-                recipe=gather_recipe,
+                recipe=recipe,
                 max_seq_length=args.max_len,
                 num_calibration_samples=args.samples,
                 **oneshot_kwargs,
             )
-        print("Applying NVFP4 quantization with calibration data...")
-        oneshot(
-            model=model,
-            dataset=ds,
-            recipe=recipe,
-            max_seq_length=args.max_len,
-            num_calibration_samples=args.samples,
-            **oneshot_kwargs,
-        )
 
     for attr in kv_shim_attrs:
         delattr(model.config, attr)
